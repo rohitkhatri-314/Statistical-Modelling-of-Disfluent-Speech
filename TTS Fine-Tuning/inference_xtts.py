@@ -108,13 +108,16 @@ def load_model(checkpoint_root, checkpoint_path=None, device="cuda"):
     # 2. Resolve fine-tuned checkpoint path
     best_model_path = checkpoint_path
     if not best_model_path or not os.path.isfile(best_model_path):
-        # Known default run path
+        # Prefer vocoder-finetuned checkpoint if it exists
+        vocoder_path = os.path.join(checkpoint_root, "vocoder_finetuned", "best_model_vocoder.pth")
         default_path = os.path.join(
             checkpoint_root,
             "xtts_stutter_partial-November-16-2026_10+08AM-0000000",
             "best_model.pth"
         )
-        if os.path.isfile(default_path):
+        if os.path.isfile(vocoder_path):
+            best_model_path = vocoder_path
+        elif os.path.isfile(default_path):
             best_model_path = default_path
         else:
             import glob
@@ -194,8 +197,8 @@ def main():
                         default="/content/drive/MyDrive/xtts_stutter_checkpoints",
                         help="Root directory containing XTTS_v2.0_original_model_files/ and run-*/")
     parser.add_argument("--checkpoint-path", type=str,
-                        default="/content/drive/MyDrive/xtts_stutter_checkpoints/xtts_stutter_partial-November-16-2026_10+08AM-0000000/best_model.pth",
-                        help="Direct path to best_model.pth")
+                        default="/content/drive/MyDrive/xtts_stutter_checkpoints/vocoder_finetuned/best_model_vocoder.pth",
+                        help="Direct path to best_model_vocoder.pth or best_model.pth")
     parser.add_argument("--text", type=str, default=None,
                         help="Text to synthesize (include verbatim disfluencies)")
     parser.add_argument("--ref-wav", type=str,
