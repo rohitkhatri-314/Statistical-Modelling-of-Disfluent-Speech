@@ -23,6 +23,7 @@ from torch.utils.data import DataLoader
 from hyperpyyaml import load_hyperpyyaml
 from peft import LoraConfig, inject_adapter_in_model
 from peft.tuners.lora import LoraLayer
+from tqdm import tqdm
 
 from tokenizer_patch import (
     DISFLUENCY_TOKENS,
@@ -155,12 +156,13 @@ def prepare_llm_stage(args, configs, tok_ids, device):
 
     emb_layer.weight.register_hook(_mask_emb_grad)
 
-    # Also allow llm_decoder (predicting speech tokens) to adapt slightly or keep frozen?
-    # Keeping llm_decoder frozen prevents forgetting base speech tokens; LoRA + token rows handle adaptation.
+    # Keep master weights in float32 so CUDA fp16 GradScaler works smoothly on T4
+    # (CosyVoice-BlankEN defaults to bfloat16 which GradScaler rejects)
+    model.float()
     model.to(device)
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total = sum(p.numel() for p in model.parameters())
-    print(f"[Stage 1: LLM] Trainable params: {trainable:,} / {total:,} (+4 masked token rows)")
+    print(f"[Stage 1: LLM] Trainable params: {trainable:,} / {total:,} (+4 masked token rows)", flush=True)
     return model
 
 
@@ -199,10 +201,11 @@ def prepare_flow_stage(args, configs, device):
         for p in estimator.parameters():
             p.requires_grad = True
 
+    model.float()
     model.to(device)
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total = sum(p.numel() for p in model.parameters())
-    print(f"[Stage 2: Flow] Trainable params: {trainable:,} / {total:,}")
+    print(f"[Stage 2: Flow] Trainable params: {trainable:,} / {total:,}", flush=True)
     return model
 
 
@@ -284,7 +287,7 @@ def train_loop(args, model, train_loader, eval_loader, device, tok_ids=None):
     global_step = 0
 
     init_eval = evaluate(model, eval_loader, device, args.fp16)
-    print(f"[Baseline Eval Loss] ({args.stage}): {init_eval:.4f}")
+    print(f"[Baseline Eval Loss] ({args.stage}): {init_eval:.4f}", flush=True)
 
     model.train()
     for epoch in range(1, args.epochs + 1):
@@ -293,19 +296,28 @@ def train_loop(args, model, train_loader, eval_loader, device, tok_ids=None):
         epoch_batches = 0
         optimizer.zero_grad(set_to_none=True)
 
-        for b_idx, batch in enumerate(train_loader, start=1):
+        pbar = tqdm(
+            enumerate(train_loader, start=1),
+            desc=f"Epoch {epoch}/{args.epochs} [{args.stage}]",
+            dynamic_ncols=True,
+            file=sys.stdout,
+        )
+        for b_idx, batch in pbar:
             with torch.amp.autocast("cuda", enabled=args.fp16, dtype=torch.float16):
                 out = model(batch, device)
                 loss = out["loss"] / args.accum_grad
 
             if not torch.isfinite(loss):
-                print(f"  [Warn] Non-finite loss at batch {b_idx}, skipping step.")
+                pbar.write(f"  [Warn] Non-finite loss at batch {b_idx}, skipping step.")
                 optimizer.zero_grad(set_to_none=True)
                 continue
 
             scaler.scale(loss).backward()
-            running_loss += float(out["loss"].item())
+            step_loss = float(out["loss"].item())
+            running_loss += step_loss
             epoch_batches += 1
+            avg_loss = running_loss / epoch_batches
+            pbar.set_postfix(loss=f"{step_loss:.3f}", avg=f"{avg_loss:.3f}", step=global_step)
 
             if b_idx % args.accum_grad == 0:
                 scaler.unscale_(optimizer)
@@ -316,18 +328,26 @@ def train_loop(args, model, train_loader, eval_loader, device, tok_ids=None):
                 scheduler.step()
                 global_step += 1
 
-                if global_step % 20 == 0:
-                    avg = running_loss / max(1, epoch_batches)
+                if global_step % 5 == 0:
                     vram_gb = torch.cuda.max_memory_allocated(device) / 1e9 if torch.cuda.is_available() else 0.0
-                    print(f"  Epoch {epoch} | OptStep {global_step} | TrainLoss {avg:.4f} | PeakVRAM {vram_gb:.2f} GB")
+                    cur_lr = optimizer.param_groups[0]["lr"]
+                    pbar.write(
+                        f"  Epoch {epoch}/{args.epochs} | Step {global_step} | "
+                        f"AvgLoss {avg_loss:.4f} | LR {cur_lr:.2e} | VRAM {vram_gb:.2f} GB"
+                    )
 
                 if args.max_steps > 0 and global_step >= args.max_steps:
                     break
 
+        pbar.close()
         eval_loss = evaluate(model, eval_loader, device, args.fp16)
         elapsed = time.time() - t0
         train_avg = running_loss / max(1, epoch_batches)
-        print(f"==> Epoch {epoch}/{args.epochs} ({elapsed:.0f}s) | Train: {train_avg:.4f} | Eval: {eval_loss:.4f}")
+        print(
+            f"==> Epoch {epoch}/{args.epochs} ({elapsed:.0f}s) | "
+            f"TrainLoss: {train_avg:.4f} | EvalLoss: {eval_loss:.4f}",
+            flush=True,
+        )
 
         if eval_loss < best_eval:
             best_eval = eval_loss
@@ -335,10 +355,10 @@ def train_loop(args, model, train_loader, eval_loader, device, tok_ids=None):
         save_stage_checkpoint(args, model, args.stage, "latest", tok_ids=tok_ids)
 
         if args.max_steps > 0 and global_step >= args.max_steps:
-            print(f"[Smoke Test] Reached --max-steps {args.max_steps}, stopping early.")
+            print(f"[Smoke Test] Reached --max-steps {args.max_steps}, stopping early.", flush=True)
             break
 
-    print(f"\n✓ Finished Stage '{args.stage}'. Best Eval Loss: {best_eval:.4f}")
+    print(f"\n✓ Finished Stage '{args.stage}'. Best Eval Loss: {best_eval:.4f}", flush=True)
 
 
 def main():
