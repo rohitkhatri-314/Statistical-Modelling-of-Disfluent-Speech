@@ -10,3 +10,4 @@ __pycache__/
 .ipynb_checkpoints/
 TTS Fine-Tuning/*.wav
 TTS Fine-Tuning/cosyvoice2_data/
+/*.pdf
