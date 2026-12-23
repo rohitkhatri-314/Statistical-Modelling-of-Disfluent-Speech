@@ -1,3 +1,12 @@
 ASR Data Augmentation and Evalution/data/
 ASR Data Augmentation and Evalution/outputs/
 ASR Data Augmentation and Evalution/.venv/
+
+# Dataset archives, generated audio outputs, and Python caches
+*.zip
+dataset_disfluent.zip
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+TTS Fine-Tuning/*.wav
+TTS Fine-Tuning/cosyvoice2_data/
