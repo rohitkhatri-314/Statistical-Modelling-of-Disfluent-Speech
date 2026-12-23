@@ -21,7 +21,8 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 from hyperpyyaml import load_hyperpyyaml
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, inject_adapter_in_model
+from peft.tuners.lora import LoraLayer
 
 from tokenizer_patch import (
     DISFLUENCY_TOKENS,
@@ -127,7 +128,9 @@ def prepare_llm_stage(args, configs, tok_ids, device):
     for p in model.parameters():
         p.requires_grad = False
 
-    # Inject PEFT LoRA on Qwen2 attention & MLP projections
+    # Inject PEFT LoRA in-place on Qwen2 attention & MLP projections
+    # Using inject_adapter_in_model keeps model.llm.model as Qwen2ForCausalLM so
+    # Qwen2LM.forward's `self.llm.model.model.embed_tokens(...)` works cleanly.
     lora_cfg = LoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_alpha,
@@ -135,7 +138,10 @@ def prepare_llm_stage(args, configs, tok_ids, device):
         bias="none",
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     )
-    model.llm.model = get_peft_model(qwen_hf, lora_cfg)
+    inject_adapter_in_model(lora_cfg, model.llm.model)
+    for n, p in model.llm.model.named_parameters():
+        if "lora_" in n:
+            p.requires_grad = True
 
     # Enable training ONLY for the newly added disfluency special token embedding rows via grad mask
     emb_layer = model.llm.model.get_input_embeddings()
@@ -176,7 +182,7 @@ def prepare_flow_stage(args, configs, device):
     ]
     if linear_names:
         target_suffixes = sorted({n.split(".")[-1] for n in linear_names})
-        print(f"[Stage 2: Flow] Applying LoRA (r={args.lora_r}) to estimator targets: {target_suffixes}")
+        print(f"[Stage 2: Flow] Applying LoRA (r={args.lora_r}) in-place to estimator targets: {target_suffixes}")
         flow_lora_cfg = LoraConfig(
             r=args.lora_r,
             lora_alpha=args.lora_alpha,
@@ -184,7 +190,10 @@ def prepare_flow_stage(args, configs, device):
             bias="none",
             target_modules=target_suffixes,
         )
-        model.decoder.estimator = get_peft_model(estimator, flow_lora_cfg)
+        inject_adapter_in_model(flow_lora_cfg, model.decoder.estimator)
+        for n, p in model.decoder.estimator.named_parameters():
+            if "lora_" in n:
+                p.requires_grad = True
     else:
         print("[Stage 2: Flow] Falling back to selective unfreezing of flow.decoder.estimator...")
         for p in estimator.parameters():
@@ -197,50 +206,47 @@ def prepare_flow_stage(args, configs, device):
     return model
 
 
+def _clone_and_merge_lora(model) -> nn.Module:
+    """Deepcopy model to CPU, merge all in-place PEFT LoraLayers, and unwrap to base nn.Linear."""
+    # Detach any backward hooks temporarily so deepcopy succeeds cleanly
+    saved_hooks = []
+    for m in model.modules():
+        for p in m.parameters(recurse=False):
+            if getattr(p, "_backward_hooks", None):
+                saved_hooks.append((p, dict(p._backward_hooks)))
+                p._backward_hooks.clear()
+    try:
+        merged_cpu = copy.deepcopy(model).cpu()
+    finally:
+        for p, hooks in saved_hooks:
+            p._backward_hooks.update(hooks)
+
+    for name, module in list(merged_cpu.named_modules()):
+        if isinstance(module, LoraLayer):
+            module.merge()
+            parent_name, _, attr = name.rpartition(".")
+            parent = merged_cpu.get_submodule(parent_name) if parent_name else merged_cpu
+            setattr(parent, attr, module.base_layer)
+    return merged_cpu
+
+
 def save_stage_checkpoint(args, model, stage: str, tag: str, tok_ids=None):
     out_root = args.output_dir / stage
     out_root.mkdir(parents=True, exist_ok=True)
 
-    # Extract merged CPU state_dict cleanly without modifying the active training PEFT wrapper
-    if stage == "llm":
-        adapter_dir = out_root / f"lora_{tag}"
-        model.llm.model.save_pretrained(str(adapter_dir))
-        if tok_ids is not None:
-            torch.save(tok_ids, str(out_root / "disfluency_token_ids.pt"))
+    merged_cpu = _clone_and_merge_lora(model)
+    save_file = out_root / f"{stage}_{tag}.pt"
+    torch.save(merged_cpu.state_dict(), str(save_file))
+    del merged_cpu
 
-        # Build clean merged state_dict from base + LoRA state without deepcopying hooks
-        base_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        # Save both raw PEFT state and clean merged weights via temporary merge_and_unload on CPU clone if no hooks block it
-        try:
-            for k in list(base_state.keys()):
-                if ".base_model.model." in k or ".lora_" in k:
-                    pass
-            # Easiest safe merge: temporarily remove backward hooks, deepcopy to CPU, merge, restore
-            emb_hooks = dict(model.llm.model.get_input_embeddings().weight._backward_hooks or {})
-            model.llm.model.get_input_embeddings().weight._backward_hooks.clear()
-            merged_cpu = copy.deepcopy(model).cpu()
-            for hid, hfn in emb_hooks.items():
-                model.llm.model.get_input_embeddings().weight._backward_hooks[hid] = hfn
-            merged_cpu.llm.model = merged_cpu.llm.model.merge_and_unload()
-            save_file = out_root / f"llm_{tag}.pt"
-            torch.save(merged_cpu.state_dict(), str(save_file))
-            del merged_cpu
-            print(f"  ✓ Saved Stage 1 adapter -> {adapter_dir} & merged weights -> {save_file}")
-        except Exception as e:
-            print(f"  ✓ Saved Stage 1 LoRA adapter -> {adapter_dir} (merged save skipped: {e})")
-    else:
-        if hasattr(model.decoder.estimator, "save_pretrained"):
-            adapter_dir = out_root / f"lora_{tag}"
-            model.decoder.estimator.save_pretrained(str(adapter_dir))
-            merged_cpu = copy.deepcopy(model).cpu()
-            merged_cpu.decoder.estimator = merged_cpu.decoder.estimator.merge_and_unload()
-            save_file = out_root / f"flow_{tag}.pt"
-            torch.save(merged_cpu.state_dict(), str(save_file))
-            del merged_cpu
-        else:
-            save_file = out_root / f"flow_{tag}.pt"
-            torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, str(save_file))
-        print(f"  ✓ Saved Stage 2 Flow checkpoint -> {save_file}")
+    # Also save raw LoRA state dict for resume/inspection
+    lora_only = {k: v.detach().cpu() for k, v in model.state_dict().items() if "lora_" in k}
+    if lora_only:
+        torch.save(lora_only, str(out_root / f"{stage}_lora_{tag}.pt"))
+    if stage == "llm" and tok_ids is not None:
+        torch.save(tok_ids, str(out_root / "disfluency_token_ids.pt"))
+
+    print(f"  ✓ Saved {stage} merged weights -> {save_file}")
 
 
 @torch.no_grad()
@@ -249,7 +255,7 @@ def evaluate(model, eval_loader, device, use_amp: bool, max_batches: int = 100):
     total_loss = 0.0
     steps = 0
     for batch in eval_loader:
-        with torch.cuda.amp.autocast(enabled=use_amp, dtype=torch.float16):
+        with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.float16):
             out = model(batch, device)
         loss = out["loss"]
         if torch.isfinite(loss):
@@ -265,7 +271,7 @@ def train_loop(args, model, train_loader, eval_loader, device, tok_ids=None):
     lr = args.lr if args.lr is not None else (1e-4 if args.stage == "llm" else 5e-5)
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=0.01)
-    scaler = torch.cuda.amp.GradScaler(enabled=args.fp16)
+    scaler = torch.amp.GradScaler("cuda", enabled=args.fp16)
 
     def lr_lambda(step):
         if step < args.warmup_steps:
@@ -288,7 +294,7 @@ def train_loop(args, model, train_loader, eval_loader, device, tok_ids=None):
         optimizer.zero_grad(set_to_none=True)
 
         for b_idx, batch in enumerate(train_loader, start=1):
-            with torch.cuda.amp.autocast(enabled=args.fp16, dtype=torch.float16):
+            with torch.amp.autocast("cuda", enabled=args.fp16, dtype=torch.float16):
                 out = model(batch, device)
                 loss = out["loss"] / args.accum_grad
 
